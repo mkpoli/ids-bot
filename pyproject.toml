@@ -1,0 +1,16 @@
+[project]
+name = "ids-bot"
+version = "0.1.0"
+description = "Matrix bot that renders IDS descriptions as IDS Workshop image cards with Unicode and Rare Character Compendium captions"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+python_files = ["test_*.py"]
