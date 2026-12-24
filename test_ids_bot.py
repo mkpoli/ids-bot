@@ -865,6 +865,31 @@ def test_names_a_description_whose_parts_are_grouped_otherwise():
 def test_regroups_inside_the_parts_of_another_arrangement():
     lookup = _described(("策", "⿱𥫗朿"), ("𥴹", "⿱策貝"), ("甲", "⿰亻𥴹"))
     assert lookup.encoded("⿰亻⿳𥫗朿貝") == ["甲"]
+    lookup = _described(("甲", "⿰亻⿱木⿱木木"))
+    assert lookup.encoded("⿰亻⿳木木木") == ["甲"] and lookup.encoded("⿰亻⿱⿱木木木") == ["甲"]
+
+
+def test_opens_every_part_of_a_long_row_that_leaves_room():
+    parts = {char: f"⿰{part}月" for char, part in zip("甲乙丙丁戊己", "木火土金水日")}
+    names = {text: [char] for char, text in parts.items()}
+    regrouper = ids_bot.Regrouper(lambda text: names.get(text, []), lambda char: [parts[char]] if char in parts else [])
+    openings = list(regrouper._openings(list(parts), ids_bot.AXES["⿰"]))
+    assert len(openings) == 1 + 6 + 15
+    assert {char for opening in openings for _, char in opening if char} == set(parts)
+
+
+def test_an_index_of_an_older_schema_answers_exact_descriptions_only(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "ids.sqlite3"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE ids (sequence TEXT NOT NULL, char TEXT NOT NULL, UNIQUE (sequence, char))")
+    db.executemany("INSERT INTO ids VALUES (?, ?)", [("⿱𥫗朿", "策"), ("⿱策貝", "𥴹")])
+    db.commit()
+    db.close()
+    lookup = ids_bot.Lookup(path, fetch_corpus=offline)
+    lookup.refresh()
+    assert lookup.encoded("⿱策貝") == ["𥴹"] and lookup.encoded("⿳𥫗朿貝") == []
 
 
 def test_a_written_character_never_stands_for_another_of_the_same_parts():
@@ -957,7 +982,14 @@ def test_skips_the_rcc_for_a_while_after_it_fails():
     lookup.refresh()
     assert lookup.find("⿰彳ヱ") == ids_bot.Found(["𭛝"])
     assert lookup.find("⿰書史") == ids_bot.Found(["𭨡"])
-    assert len(fetch.asked) == 1
+    assert fetch.asked == [{"ids": "⿰彳ヱ"}, {"code": "U+2D6DD"}]
+
+
+def test_a_failure_over_a_found_character_keeps_the_records_of_the_description():
+    fetch = rare({"ids=⿰彳ヱ": [0x2A], "code=U+2D6DD": OSError("down")})
+    lookup = ids_bot.Lookup(fetch_corpus=lambda: IDS_CORPUS, fetch_rare=fetch)
+    lookup.refresh()
+    assert lookup.find("⿰彳ヱ") == ids_bot.Found(["𭛝"], [(0x2A, "")])
 
 
 def test_bot_captions_the_card_with_what_the_description_names():

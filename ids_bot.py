@@ -1000,6 +1000,7 @@ class Regrouper:
         self._described = cache(described)
         self._forms = cache(forms)
         self._known: dict[str, list[str]] = {}
+        self._written: dict[str, list[str]] = {}
         self._tries = REGROUP_TRIES
 
     def names(self, tree: Tree) -> list[str]:
@@ -1018,13 +1019,17 @@ class Regrouper:
             spellings = [operator]
             for part in parts:
                 spellings = [head + tail for head in spellings for tail in self._spellings(part)][:REGROUP_SPELLINGS]
+            self._written[self._text(tree)] = spellings
             return self._named_by(spellings)
         row = self._row(tree, axis)
         found: dict[str, None] = {}
+        written = self._written.setdefault(self._text(tree), [])
         for opened in self._openings(row, axis):
             if self._tries <= 0:
                 break
-            found.update(dict.fromkeys(self._chart(opened, axis)))
+            chars, texts = self._chart(opened, axis)
+            found.update(dict.fromkeys(chars))
+            written.extend(texts[:REGROUP_SPELLINGS - len(written)])
         return list(found)
 
     def _named_by(self, spellings: Iterable[str]) -> list[str]:
@@ -1040,7 +1045,9 @@ class Regrouper:
     def _spellings(self, part: Tree) -> list[str]:
         if isinstance(part, str):
             return self._formed([part])
-        return [*self._formed(self.names(part)), self._text(part)][:REGROUP_SPELLINGS]
+        text = self._text(part)
+        chars = self._formed(self.names(part))
+        return list(dict.fromkeys([*chars, text, *self._written.get(text, [])]))[:REGROUP_SPELLINGS]
 
     def _formed(self, chars: list[str]) -> list[str]:
         return list(dict.fromkeys([*chars, *(form for char in chars for form in self._forms(char))]))
@@ -1070,12 +1077,22 @@ class Regrouper:
                         if opened not in ways:
                             ways.append(opened)
             choices.append(ways)
-        combinations = itertools.islice(itertools.product(*choices), REGROUP_OPENINGS)
-        for combination in combinations:
-            if sum(len(parts) for parts, _ in combination) <= REGROUP_PARTS:
-                yield list(combination)
 
-    def _chart(self, row: list[tuple[list[Tree], str | None]], axis: tuple[str, str]) -> list[str]:
+        def fitting(at: int, room: int) -> Iterator[list[tuple[list[Tree], str | None]]]:
+            """The ways to open the parts from `at` on that leave every later part its place in `room`."""
+            if at == len(choices):
+                yield []
+                return
+            later = len(choices) - at - 1
+            for way in choices[at]:
+                if len(way[0]) + later <= room:
+                    for rest in fitting(at + 1, room - len(way[0])):
+                        yield [way, *rest]
+
+        yield from itertools.islice(fitting(0, REGROUP_PARTS), REGROUP_OPENINGS)
+
+    def _chart(self, row: list[tuple[list[Tree], str | None]], axis: tuple[str, str]) -> tuple[list[str], list[str]]:
+        """The characters a row names, and the ways it can be written."""
         two, three = axis
         cells: dict[tuple[int, int], list[str]] = {}
         at = 0
@@ -1087,6 +1104,7 @@ class Regrouper:
             at += len(parts)
         whole = (0, at)
         named: list[str] = []
+        written: list[str] = []
         for length in range(2, at + 1):
             for start in range(at - length + 1):
                 end = start + length
@@ -1100,10 +1118,10 @@ class Regrouper:
                 texts.sort(key=len)
                 chars = self._named_by(texts)
                 if (start, end) == whole:
-                    named = chars
+                    named, written = chars, texts
                 else:
                     cells[start, end] = [*self._formed(chars), *texts][:REGROUP_SPELLINGS]
-        return named
+        return named, written
 
 
 FETCH_ERRORS = (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError)
@@ -1254,7 +1272,8 @@ class Lookup:
             if exact:
                 return exact
             tree = _tree(sequence)
-            if tree is None:
+            # An index kept from an older schema has no lookup by character.
+            if tree is None or not column("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", "ids_char"):
                 return []
             return Regrouper(named, described).names(tree) or Regrouper(named, described, forms).names(tree)
         except sqlite3.Error as error:
@@ -1281,13 +1300,14 @@ class Lookup:
 
     def find(self, sequence: str) -> Found:
         chars = self.encoded(sequence)
+        # The description itself is asked first, so a failure over a character found for it cannot take its answer.
+        described = self._rare({"ids": sequence}) if len(sequence) <= LONGEST else []
         records: dict[int, str] = {}
         for char in chars:
             for record in self._rare({"code": code_point(char)}):
                 records.setdefault(record, char)
-        if len(sequence) <= LONGEST:
-            for record in self._rare({"ids": sequence}):
-                records.setdefault(record, "")
+        for record in described:
+            records.setdefault(record, "")
         return Found(chars, sorted(records.items()))
 
 
