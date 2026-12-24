@@ -846,6 +846,36 @@ def test_reads_ids_corpus_rows_including_ext_j():
     assert lookup.encoded("⿱二山") == ["𲐂"]
 
 
+def _described(*rows):
+    lookup = ids_bot.Lookup(fetch_corpus=lambda: _corpus(
+        [[f"ucs:{ord(char):04X}", text, None, [0], "G", "source", "ready"] for char, text in rows]))
+    lookup.refresh()
+    return lookup
+
+
+def test_names_a_description_whose_parts_are_grouped_otherwise():
+    lookup = _described(("策", "⿱𥫗朿"), ("𧵩", "⿱朿貝"), ("𥴹", "⿱策貝"), ("貝", "⿱目八"), ("莫", "⿳艹日大"), ("旲", "⿱日大"))
+    for text in ("⿱策貝", "⿳𥫗朿貝", "⿱⿱𥫗朿貝", "⿱𥫗⿱朿貝", "⿱𥫗𧵩", "⿱策⿱目八"):
+        assert lookup.encoded(text) == ["𥴹"], text
+    assert lookup.encoded("⿱艹旲") == ["莫"]
+    assert lookup.encoded("⿲𥫗朿貝") == [] and lookup.encoded("⿳朿𥫗貝") == []
+
+
+def test_regroups_inside_the_parts_of_another_arrangement():
+    lookup = _described(("策", "⿱𥫗朿"), ("𥴹", "⿱策貝"), ("甲", "⿰亻𥴹"))
+    assert lookup.encoded("⿰亻⿳𥫗朿貝") == ["甲"]
+
+
+def test_a_written_character_never_stands_for_another_of_the_same_parts():
+    lookup = _described(("土", "⿱十一"), ("士", "⿱十一"), ("吉", "⿱士口"), ("𠮷", "⿱土口"), ("甲", "⿱吉冖"), ("乙", "⿱𠮷冖"))
+    assert lookup.encoded("⿳士口冖") == ["甲"] and lookup.encoded("⿳土口冖") == ["乙"]
+
+
+def test_an_exact_description_leads_alone():
+    lookup = _described(("甲", "⿳木木木"), ("林", "⿱木木"), ("乙", "⿱林木"))
+    assert lookup.encoded("⿳木木木") == ["甲"] and lookup.encoded("⿱林木") == ["乙"]
+
+
 def rare(answers):
     """A fake /api/match: `answers` maps `ids=…` or `code=…` to the record ids it names."""
     asked = []

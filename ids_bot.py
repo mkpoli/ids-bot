@@ -25,6 +25,7 @@ import hashlib
 import html
 import http.client
 import io
+import itertools
 import json
 import logging
 import os
@@ -40,6 +41,7 @@ import zlib
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
+from functools import cache
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -56,7 +58,7 @@ HOMESERVER = "https://matrix.glyphatlas.org"
 # Merged IDS corpus from ids-input (BabelStone, CHISE Basic–Ext J, Yi Bai, curated project rows).
 IDS_CORPUS_URL = "https://raw.githubusercontent.com/mkpoli/ids-input/main/data/ids-corpus.json.gz"
 IDS_TABLE_MAX_AGE = 30 * 86400
-IDS_INDEX_VERSION = "ids-corpus-v1"
+IDS_INDEX_VERSION = "ids-corpus-v2"
 UCS_SUBJECT = re.compile(r"^ucs:([0-9A-Fa-f]{4,6})$")
 CORPUS_STATUSES = frozenset(("ready", "unresolved", "unsupported"))
 # The rare-character collection (RCC); its open /api/match answers the records a description or a code names.
@@ -922,6 +924,126 @@ def fetch_rare(params: dict[str, str]) -> Any:
     return json.loads(_get(url, "application/json", RARE_TIMEOUT, 1024 * 1024))
 
 
+# The two- and three-part operators of one axis: ⿳ABC, ⿱⿱ABC and ⿱A⿱BC lay the same parts out alike.
+AXES = {"⿰": ("⿰", "⿲"), "⿲": ("⿰", "⿲"), "⿱": ("⿱", "⿳"), "⿳": ("⿱", "⿳")}
+# Bounds on one regrouping: the parts in a row, the ways to open them, and the spellings kept for a run of them.
+REGROUP_PARTS = 8
+REGROUP_OPENINGS = 32
+REGROUP_SPELLINGS = 24
+
+Tree = str | tuple[str, list["Tree"]]
+
+
+def _tree(sequence: str) -> Tree | None:
+    """A plain description as nested `(operator, parts)`; None when it is malformed or has notes or selectors."""
+    if re.search(r"[\[\]#()\ufe00-\ufe0f\U000e0100-\U000e01ef]", sequence):
+        return None
+    tokens = re.findall(r"&[^;]+;|\{[^}]*\}|.", sequence, re.S)
+    at = 0
+
+    def read() -> Tree:
+        nonlocal at
+        token = tokens[at]
+        at += 1
+        return (token, [read() for _ in range(OPERATORS[token])]) if token in OPERATORS else token
+
+    try:
+        tree = read()
+    except IndexError:
+        return None
+    return tree if at == len(tokens) else None
+
+
+class Regrouper:
+    """Names a description by its parts grouped otherwise along one axis: ⿳𥫗朿貝 is 𥴹, described as ⿱策貝.
+
+    A character the description writes stays that character: ⿳士口冖 never takes 士 for 土, though both open as ⿱十一.
+    `named` gives the characters a description names, `described` the descriptions of a character."""
+
+    def __init__(self, named: Callable[[str], list[str]], described: Callable[[str], list[str]]):
+        self._named = cache(named)
+        self._described = cache(described)
+
+    def names(self, tree: Tree) -> list[str]:
+        """The characters `tree` names, those of its shortest spellings first."""
+        if isinstance(tree, str):
+            return []
+        operator, parts = tree
+        axis = AXES.get(operator)
+        if axis is None:
+            spellings = [operator]
+            for part in parts:
+                spellings = [head + tail for head in spellings for tail in self._spellings(part)][:REGROUP_SPELLINGS]
+            return list(dict.fromkeys(char for text in spellings for char in self._named(text)))
+        row = self._row(tree, axis)
+        found: dict[str, None] = {}
+        for opened in self._openings(row, axis):
+            found.update(dict.fromkeys(self._chart(opened, axis)))
+        return list(found)
+
+    def _spellings(self, part: Tree) -> list[str]:
+        if isinstance(part, str):
+            return [part]
+        return [*self.names(part), self._text(part)][:REGROUP_SPELLINGS]
+
+    def _text(self, part: Tree) -> str:
+        return part if isinstance(part, str) else part[0] + "".join(map(self._text, part[1]))
+
+    def _row(self, tree: Tree, axis: tuple[str, str]) -> list[Tree]:
+        """The parts along `axis`, nested groups of the same axis laid out in one row."""
+        if isinstance(tree, str) or tree[0] not in axis:
+            return [tree]
+        return [part for child in tree[1] for part in self._row(child, axis)]
+
+    def _openings(self, row: list[Tree], axis: tuple[str, str]) -> Iterator[list[tuple[list[Tree], str | None]]]:
+        """The row as written, then with characters opened into their own parts along the axis; each entry is
+        the parts it stands for and the character it was opened from."""
+        choices: list[list[tuple[list[Tree], str | None]]] = []
+        for part in row:
+            ways: list[tuple[list[Tree], str | None]] = [([part], None)]
+            if isinstance(part, str):
+                for text in self._described(part):
+                    tree = _tree(text)
+                    if tree is not None and not isinstance(tree, str) and tree[0] in axis:
+                        opened = (self._row(tree, axis), part)
+                        if opened not in ways:
+                            ways.append(opened)
+            choices.append(ways)
+        combinations = itertools.islice(itertools.product(*choices), REGROUP_OPENINGS)
+        for combination in combinations:
+            if sum(len(parts) for parts, _ in combination) <= REGROUP_PARTS:
+                yield list(combination)
+
+    def _chart(self, row: list[tuple[list[Tree], str | None]], axis: tuple[str, str]) -> list[str]:
+        two, three = axis
+        cells: dict[tuple[int, int], list[str]] = {}
+        at = 0
+        for parts, char in row:
+            for offset, part in enumerate(parts):
+                cells[at + offset, at + offset + 1] = self._spellings(part)
+            if char is not None:
+                cells[at, at + len(parts)] = [char]
+            at += len(parts)
+        whole = (0, at)
+        named: list[str] = []
+        for length in range(2, at + 1):
+            for start in range(at - length + 1):
+                end = start + length
+                if (start, end) in cells:
+                    continue
+                texts = [two + a + b for cut in range(start + 1, end)
+                         for a in cells[start, cut] for b in cells[cut, end]]
+                texts += [three + a + b + c for first in range(start + 1, end) for second in range(first + 1, end)
+                          for a in cells[start, first] for b in cells[first, second] for c in cells[second, end]]
+                texts.sort(key=len)
+                chars = list(dict.fromkeys(char for text in texts for char in self._named(text)))
+                if (start, end) == whole:
+                    named = chars
+                else:
+                    cells[start, end] = [*chars, *texts][:REGROUP_SPELLINGS]
+        return named
+
+
 FETCH_ERRORS = (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError)
 
 
@@ -1022,6 +1144,7 @@ class Lookup:
             db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             db.execute("INSERT INTO meta VALUES ('version', ?)", (IDS_INDEX_VERSION,))
             db.execute("CREATE TABLE ids (sequence TEXT NOT NULL, char TEXT NOT NULL, UNIQUE (sequence, char))")
+            db.execute("CREATE INDEX ids_char ON ids (char)")
             db.executemany("INSERT OR IGNORE INTO ids VALUES (?, ?)", ids_corpus_rows(corpus))
             count = db.execute("SELECT count(*) FROM ids").fetchone()[0]
             db.commit()
@@ -1043,12 +1166,27 @@ class Lookup:
         return count
 
     def encoded(self, sequence: str) -> list[str]:
-        """The encoded characters the IDS corpus describes as `sequence`, in source-priority and code-point order."""
-        if self._db is None:
+        """The encoded characters the IDS corpus describes as `sequence`, in source-priority and code-point order;
+        where it describes none so, those it describes by the same parts grouped otherwise."""
+        db = self._db
+        if db is None:
             return []
+
+        def column(query: str, value: str) -> list[str]:
+            return [text for (text,) in db.execute(query, (value,))]
+
+        def named(text: str) -> list[str]:
+            return column("SELECT char FROM ids WHERE sequence = ? ORDER BY rowid", text)
+
+        def described(char: str) -> list[str]:
+            return column("SELECT sequence FROM ids WHERE char = ? ORDER BY rowid", char)
+
         try:
-            rows = self._db.execute("SELECT char FROM ids WHERE sequence = ? ORDER BY rowid", (sequence,))
-            return [char for (char,) in rows]
+            exact = named(sequence)
+            if exact:
+                return exact
+            tree = _tree(sequence)
+            return Regrouper(named, described).names(tree) if tree is not None else []
         except sqlite3.Error as error:
             log.warning("reading the IDS corpus index: %s", error)
             return []
