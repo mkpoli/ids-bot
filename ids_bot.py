@@ -40,7 +40,7 @@ import urllib.request
 import zlib
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from functools import cache
 from pathlib import Path
 from typing import Any, TypeVar
@@ -60,6 +60,8 @@ IDS_CORPUS_URL = "https://raw.githubusercontent.com/mkpoli/ids-input/main/data/i
 IDS_TABLE_MAX_AGE = 30 * 86400
 IDS_INDEX_VERSION = "ids-corpus-v2"
 UCS_SUBJECT = re.compile(r"^ucs:([0-9A-Fa-f]{4,6})$")
+# The bases on which two components are forms of one radical.
+FORM_BASES = frozenset(("radical-form", "positional-form"))
 CORPUS_STATUSES = frozenset(("ready", "unresolved", "unsupported"))
 # The rare-character collection (RCC); its open /api/match answers the records a description or a code names.
 RARE = "https://rare.glyphatlas.org/"
@@ -905,6 +907,31 @@ def ids_corpus_rows(data: dict[str, Any]) -> Iterator[tuple[str, str]]:
         yield text, char
 
 
+def ids_corpus_forms(data: dict[str, Any]) -> Iterator[tuple[str, str]]:
+    """Each `(form, form)` pair of one radical in the corpus, both ways round: 竹 and 𥫗, ⺗ and 㣺."""
+    equivalences = data.get("equivalences") if isinstance(data, dict) else None
+    if not isinstance(equivalences, dict):
+        return
+    columns, rows = equivalences.get("columns"), equivalences.get("rows")
+    if not isinstance(columns, list) or not isinstance(rows, list) or not {"a", "b", "basis"} <= set(columns):
+        return
+    a_at, b_at, basis_at = columns.index("a"), columns.index("b"), columns.index("basis")
+    groups: dict[str, set[str]] = {}
+    for row in rows:
+        if not isinstance(row, list) or len(row) <= max(a_at, b_at, basis_at) or row[basis_at] not in FORM_BASES:
+            continue
+        ends = [UCS_SUBJECT.fullmatch(str(row[at])) for at in (a_at, b_at)]
+        if ends[0] is None or ends[1] is None:
+            continue
+        a, b = (chr(int(end.group(1), 16)) for end in ends if end is not None)
+        joined = groups.get(a, {a}) | groups.get(b, {b})
+        for char in joined:
+            groups[char] = joined
+    for char, group in sorted(groups.items()):
+        for other in sorted(group - {char}):
+            yield char, other
+
+
 def _get(url: str, accept: str, timeout: float, limit: int) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": accept})
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -930,6 +957,8 @@ AXES = {"⿰": ("⿰", "⿲"), "⿲": ("⿰", "⿲"), "⿱": ("⿱", "⿳"), "�
 REGROUP_PARTS = 8
 REGROUP_OPENINGS = 32
 REGROUP_SPELLINGS = 24
+# The spellings one description may try in all; past it, what was found stands.
+REGROUP_TRIES = 40_000
 
 Tree = str | tuple[str, list["Tree"]]
 
@@ -957,34 +986,64 @@ def _tree(sequence: str) -> Tree | None:
 class Regrouper:
     """Names a description by its parts grouped otherwise along one axis: ⿳𥫗朿貝 is 𥴹, described as ⿱策貝.
 
-    A character the description writes stays that character: ⿳士口冖 never takes 士 for 土, though both open as ⿱十一.
-    `named` gives the characters a description names, `described` the descriptions of a character."""
+    A character the description writes stays that character: 士 and 土 are both ⿱十一, so neither is opened into it.
+    `named` gives the characters a description names, `described` the descriptions of a character, and
+    `forms` the other forms of a radical that may stand for it."""
 
-    def __init__(self, named: Callable[[str], list[str]], described: Callable[[str], list[str]]):
+    def __init__(
+        self,
+        named: Callable[[str], list[str]],
+        described: Callable[[str], list[str]],
+        forms: Callable[[str], list[str]] = lambda char: [],
+    ):
         self._named = cache(named)
         self._described = cache(described)
+        self._forms = cache(forms)
+        self._known: dict[str, list[str]] = {}
+        self._tries = REGROUP_TRIES
 
     def names(self, tree: Tree) -> list[str]:
-        """The characters `tree` names, those of its shortest spellings first."""
+        """The characters `tree` names, those of its shortest spellings first; each part is worked out once."""
         if isinstance(tree, str):
             return []
+        text = self._text(tree)
+        if text not in self._known:
+            self._known[text] = self._names(tree)
+        return self._known[text]
+
+    def _names(self, tree: tuple[str, list[Tree]]) -> list[str]:
         operator, parts = tree
         axis = AXES.get(operator)
         if axis is None:
             spellings = [operator]
             for part in parts:
                 spellings = [head + tail for head in spellings for tail in self._spellings(part)][:REGROUP_SPELLINGS]
-            return list(dict.fromkeys(char for text in spellings for char in self._named(text)))
+            return self._named_by(spellings)
         row = self._row(tree, axis)
         found: dict[str, None] = {}
         for opened in self._openings(row, axis):
+            if self._tries <= 0:
+                break
             found.update(dict.fromkeys(self._chart(opened, axis)))
+        return list(found)
+
+    def _named_by(self, spellings: Iterable[str]) -> list[str]:
+        """The characters `spellings` name, as far as the tries left go."""
+        found: dict[str, None] = {}
+        for text in spellings:
+            if self._tries <= 0:
+                break
+            self._tries -= 1
+            found.update(dict.fromkeys(self._named(text)))
         return list(found)
 
     def _spellings(self, part: Tree) -> list[str]:
         if isinstance(part, str):
-            return [part]
-        return [*self.names(part), self._text(part)][:REGROUP_SPELLINGS]
+            return self._formed([part])
+        return [*self._formed(self.names(part)), self._text(part)][:REGROUP_SPELLINGS]
+
+    def _formed(self, chars: list[str]) -> list[str]:
+        return list(dict.fromkeys([*chars, *(form for char in chars for form in self._forms(char))]))
 
     def _text(self, part: Tree) -> str:
         return part if isinstance(part, str) else part[0] + "".join(map(self._text, part[1]))
@@ -1003,6 +1062,8 @@ class Regrouper:
             ways: list[tuple[list[Tree], str | None]] = [([part], None)]
             if isinstance(part, str):
                 for text in self._described(part):
+                    if self._named(text) != [part]:
+                        continue
                     tree = _tree(text)
                     if tree is not None and not isinstance(tree, str) and tree[0] in axis:
                         opened = (self._row(tree, axis), part)
@@ -1022,7 +1083,7 @@ class Regrouper:
             for offset, part in enumerate(parts):
                 cells[at + offset, at + offset + 1] = self._spellings(part)
             if char is not None:
-                cells[at, at + len(parts)] = [char]
+                cells[at, at + len(parts)] = self._formed([char])
             at += len(parts)
         whole = (0, at)
         named: list[str] = []
@@ -1031,16 +1092,17 @@ class Regrouper:
                 end = start + length
                 if (start, end) in cells:
                     continue
-                texts = [two + a + b for cut in range(start + 1, end)
-                         for a in cells[start, cut] for b in cells[cut, end]]
-                texts += [three + a + b + c for first in range(start + 1, end) for second in range(first + 1, end)
-                          for a in cells[start, first] for b in cells[first, second] for c in cells[second, end]]
+                pairs = (two + a + b for cut in range(start + 1, end)
+                         for a in cells[start, cut] for b in cells[cut, end])
+                triples = (three + a + b + c for first in range(start + 1, end) for second in range(first + 1, end)
+                           for a in cells[start, first] for b in cells[first, second] for c in cells[second, end])
+                texts = list(itertools.islice(itertools.chain(pairs, triples), max(self._tries, 0)))
                 texts.sort(key=len)
-                chars = list(dict.fromkeys(char for text in texts for char in self._named(text)))
+                chars = self._named_by(texts)
                 if (start, end) == whole:
                     named = chars
                 else:
-                    cells[start, end] = [*chars, *texts][:REGROUP_SPELLINGS]
+                    cells[start, end] = [*self._formed(chars), *texts][:REGROUP_SPELLINGS]
         return named
 
 
@@ -1144,6 +1206,8 @@ class Lookup:
             db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             db.execute("INSERT INTO meta VALUES ('version', ?)", (IDS_INDEX_VERSION,))
             db.execute("CREATE TABLE ids (sequence TEXT NOT NULL, char TEXT NOT NULL, UNIQUE (sequence, char))")
+            db.execute("CREATE TABLE forms (char TEXT NOT NULL, form TEXT NOT NULL, PRIMARY KEY (char, form)) WITHOUT ROWID")
+            db.executemany("INSERT OR IGNORE INTO forms VALUES (?, ?)", ids_corpus_forms(corpus))
             db.execute("CREATE INDEX ids_char ON ids (char)")
             db.executemany("INSERT OR IGNORE INTO ids VALUES (?, ?)", ids_corpus_rows(corpus))
             count = db.execute("SELECT count(*) FROM ids").fetchone()[0]
@@ -1167,7 +1231,8 @@ class Lookup:
 
     def encoded(self, sequence: str) -> list[str]:
         """The encoded characters the IDS corpus describes as `sequence`, in source-priority and code-point order;
-        where it describes none so, those it describes by the same parts grouped otherwise."""
+        where it describes none so, those it describes by the same parts grouped otherwise, and
+        failing those by other forms of the same radicals."""
         db = self._db
         if db is None:
             return []
@@ -1181,12 +1246,17 @@ class Lookup:
         def described(char: str) -> list[str]:
             return column("SELECT sequence FROM ids WHERE char = ? ORDER BY rowid", char)
 
+        def forms(char: str) -> list[str]:
+            return column("SELECT form FROM forms WHERE char = ? ORDER BY form", char)
+
         try:
             exact = named(sequence)
             if exact:
                 return exact
             tree = _tree(sequence)
-            return Regrouper(named, described).names(tree) if tree is not None else []
+            if tree is None:
+                return []
+            return Regrouper(named, described).names(tree) or Regrouper(named, described, forms).names(tree)
         except sqlite3.Error as error:
             log.warning("reading the IDS corpus index: %s", error)
             return []

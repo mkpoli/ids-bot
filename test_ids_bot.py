@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import logging
 import struct
 import zlib
@@ -869,6 +870,29 @@ def test_regroups_inside_the_parts_of_another_arrangement():
 def test_a_written_character_never_stands_for_another_of_the_same_parts():
     lookup = _described(("土", "⿱十一"), ("士", "⿱十一"), ("吉", "⿱士口"), ("𠮷", "⿱土口"), ("甲", "⿱吉冖"), ("乙", "⿱𠮷冖"))
     assert lookup.encoded("⿳士口冖") == ["甲"] and lookup.encoded("⿳土口冖") == ["乙"]
+    lookup = _described(("土", "⿱十一"), ("士", "⿱十一"), ("𠮛", "⿱一口"), ("𠮷", "⿱十𠮛"), ("舎", "⿱𠆢𠮷"))
+    assert lookup.encoded("⿱𠆢⿱士口") == []
+
+
+def test_reads_another_form_of_a_radical_when_the_written_one_names_nothing():
+    corpus = _corpus([[f"ucs:{ord(char):04X}", text, None, [0], "G", "source", "ready"] for char, text in (
+        ("𥶟", "⿳𥫗品𠇍"), ("品", "⿱口吅"), ("吅", "⿰口口"), ("𠇍", "⿱𠆢⺗"), ("㣺", "⿰小丶"))])
+    corpus["equivalences"] = {"columns": ["a", "b", "kind", "basis"], "rows": [
+        [f"ucs:{ord(a):04X}", f"ucs:{ord(b):04X}", "class-member", basis] for a, b, basis in (
+            ("𥫗", "竹", "positional-form"), ("𠆢", "人", "positional-form"), ("㣺", "心", "positional-form"),
+            ("⺗", "心", "radical-form"), ("口", "囗", "unifiable-variant"))]}
+    lookup = ids_bot.Lookup(fetch_corpus=lambda: corpus)
+    lookup.refresh()
+    for text in ("⿱𥫗⿳⿱口⿰口口𠆢⿰小丶", "⿱𥫗⿳品𠆢⺗", "⿳竹品⿱人⺗"):
+        assert lookup.encoded(text) == ["𥶟"], text
+    assert lookup.encoded("⿳竹⿱囗吅𠇍") == []
+
+
+def test_deep_nesting_is_answered_at_once():
+    lookup = _described(("林", "⿰木木"), ("旦", "⿱日一"))
+    started = time.monotonic()
+    lookup.encoded("⿰林⿱旦" * 40 + "木")
+    assert time.monotonic() - started < 2
 
 
 def test_an_exact_description_leads_alone():
