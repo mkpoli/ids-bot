@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import logging
 import struct
 import zlib
@@ -846,6 +847,84 @@ def test_reads_ids_corpus_rows_including_ext_j():
     assert lookup.encoded("⿱二山") == ["𲐂"]
 
 
+def _described(*rows):
+    lookup = ids_bot.Lookup(fetch_corpus=lambda: _corpus(
+        [[f"ucs:{ord(char):04X}", text, None, [0], "G", "source", "ready"] for char, text in rows]))
+    lookup.refresh()
+    return lookup
+
+
+def test_names_a_description_whose_parts_are_grouped_otherwise():
+    lookup = _described(("策", "⿱𥫗朿"), ("𧵩", "⿱朿貝"), ("𥴹", "⿱策貝"), ("貝", "⿱目八"), ("莫", "⿳艹日大"), ("旲", "⿱日大"))
+    for text in ("⿱策貝", "⿳𥫗朿貝", "⿱⿱𥫗朿貝", "⿱𥫗⿱朿貝", "⿱𥫗𧵩", "⿱策⿱目八"):
+        assert lookup.encoded(text) == ["𥴹"], text
+    assert lookup.encoded("⿱艹旲") == ["莫"]
+    assert lookup.encoded("⿲𥫗朿貝") == [] and lookup.encoded("⿳朿𥫗貝") == []
+
+
+def test_regroups_inside_the_parts_of_another_arrangement():
+    lookup = _described(("策", "⿱𥫗朿"), ("𥴹", "⿱策貝"), ("甲", "⿰亻𥴹"))
+    assert lookup.encoded("⿰亻⿳𥫗朿貝") == ["甲"]
+    lookup = _described(("甲", "⿰亻⿱木⿱木木"))
+    assert lookup.encoded("⿰亻⿳木木木") == ["甲"] and lookup.encoded("⿰亻⿱⿱木木木") == ["甲"]
+
+
+def test_opens_every_part_of_a_long_row_that_leaves_room():
+    parts = {char: f"⿰{part}月" for char, part in zip("甲乙丙丁戊己", "木火土金水日")}
+    names = {text: [char] for char, text in parts.items()}
+    regrouper = ids_bot.Regrouper(lambda text: names.get(text, []), lambda char: [parts[char]] if char in parts else [])
+    openings = list(regrouper._openings(list(parts), ids_bot.AXES["⿰"]))
+    assert len(openings) == 1 + 6 + 15
+    assert {char for opening in openings for _, char in opening if char} == set(parts)
+
+
+def test_an_index_of_an_older_schema_answers_exact_descriptions_only(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "ids.sqlite3"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE ids (sequence TEXT NOT NULL, char TEXT NOT NULL, UNIQUE (sequence, char))")
+    db.executemany("INSERT INTO ids VALUES (?, ?)", [("⿱𥫗朿", "策"), ("⿱策貝", "𥴹")])
+    db.commit()
+    db.close()
+    lookup = ids_bot.Lookup(path, fetch_corpus=offline)
+    lookup.refresh()
+    assert lookup.encoded("⿱策貝") == ["𥴹"] and lookup.encoded("⿳𥫗朿貝") == []
+
+
+def test_a_written_character_never_stands_for_another_of_the_same_parts():
+    lookup = _described(("土", "⿱十一"), ("士", "⿱十一"), ("吉", "⿱士口"), ("𠮷", "⿱土口"), ("甲", "⿱吉冖"), ("乙", "⿱𠮷冖"))
+    assert lookup.encoded("⿳士口冖") == ["甲"] and lookup.encoded("⿳土口冖") == ["乙"]
+    lookup = _described(("土", "⿱十一"), ("士", "⿱十一"), ("𠮛", "⿱一口"), ("𠮷", "⿱十𠮛"), ("舎", "⿱𠆢𠮷"))
+    assert lookup.encoded("⿱𠆢⿱士口") == []
+
+
+def test_reads_another_form_of_a_radical_when_the_written_one_names_nothing():
+    corpus = _corpus([[f"ucs:{ord(char):04X}", text, None, [0], "G", "source", "ready"] for char, text in (
+        ("𥶟", "⿳𥫗品𠇍"), ("品", "⿱口吅"), ("吅", "⿰口口"), ("𠇍", "⿱𠆢⺗"), ("㣺", "⿰小丶"))])
+    corpus["equivalences"] = {"columns": ["a", "b", "kind", "basis"], "rows": [
+        [f"ucs:{ord(a):04X}", f"ucs:{ord(b):04X}", "class-member", basis] for a, b, basis in (
+            ("𥫗", "竹", "positional-form"), ("𠆢", "人", "positional-form"), ("㣺", "心", "positional-form"),
+            ("⺗", "心", "radical-form"), ("口", "囗", "unifiable-variant"))]}
+    lookup = ids_bot.Lookup(fetch_corpus=lambda: corpus)
+    lookup.refresh()
+    for text in ("⿱𥫗⿳⿱口⿰口口𠆢⿰小丶", "⿱𥫗⿳品𠆢⺗", "⿳竹品⿱人⺗"):
+        assert lookup.encoded(text) == ["𥶟"], text
+    assert lookup.encoded("⿳竹⿱囗吅𠇍") == []
+
+
+def test_deep_nesting_is_answered_at_once():
+    lookup = _described(("林", "⿰木木"), ("旦", "⿱日一"))
+    started = time.monotonic()
+    lookup.encoded("⿰林⿱旦" * 40 + "木")
+    assert time.monotonic() - started < 2
+
+
+def test_an_exact_description_leads_alone():
+    lookup = _described(("甲", "⿳木木木"), ("林", "⿱木木"), ("乙", "⿱林木"))
+    assert lookup.encoded("⿳木木木") == ["甲"] and lookup.encoded("⿱林木") == ["乙"]
+
+
 def rare(answers):
     """A fake /api/match: `answers` maps `ids=…` or `code=…` to the record ids it names."""
     asked = []
@@ -903,7 +982,14 @@ def test_skips_the_rcc_for_a_while_after_it_fails():
     lookup.refresh()
     assert lookup.find("⿰彳ヱ") == ids_bot.Found(["𭛝"])
     assert lookup.find("⿰書史") == ids_bot.Found(["𭨡"])
-    assert len(fetch.asked) == 1
+    assert fetch.asked == [{"ids": "⿰彳ヱ"}, {"code": "U+2D6DD"}]
+
+
+def test_a_failure_over_a_found_character_keeps_the_records_of_the_description():
+    fetch = rare({"ids=⿰彳ヱ": [0x2A], "code=U+2D6DD": OSError("down")})
+    lookup = ids_bot.Lookup(fetch_corpus=lambda: IDS_CORPUS, fetch_rare=fetch)
+    lookup.refresh()
+    assert lookup.find("⿰彳ヱ") == ids_bot.Found(["𭛝"], [(0x2A, "")])
 
 
 def test_bot_captions_the_card_with_what_the_description_names():
