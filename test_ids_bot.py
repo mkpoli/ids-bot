@@ -1090,10 +1090,28 @@ def test_a_card_is_drawn_in_each_style_the_message_names():
     assert ids_bot.cards(message("宋體 ⿰木木"), USER)[0].url.endswith(".png?face=serif")
 
 
-def test_plain_words_and_components_name_no_style():
-    for text in ("a regular ⿰木木 on my pen", "Regular updates ⿰木木", "⿰木版", "⿰木楷", "Sans-serif ⿰木木", "仿宋體 ⿰木木"[3:]):
-        assert {c.style for c in ids_bot.cards(message(text), USER)} == {"sans"}, text
-    assert [c.style for c in ids_bot.cards(message("仿宋體 ⿰木木"), USER)] == ["fangsong"]
+def test_reads_style_names_and_no_look_alikes():
+    for text, named in {
+        "黒体と明朝体": ["sans", "serif"], "Sans-serif and Serif": ["sans", "serif"], "sans Serif": ["sans"],
+        "硬筆楷體": ["pen-writing"], "木版明朝": ["woodblock"], "仿宋體": ["fangsong"], "霞鶩文楷": ["pen-writing"],
+        "Regular vs Pen": ["regular", "pen-writing"], "Regular font": ["regular"], "Serif, Regular, Pen": ["serif", "regular", "pen-writing"],
+        "木刻體的": ["woodblock"], "楷體的": ["regular"], "See https://example.com/Woodblock/foo": ["sans"],
+    }.items():
+        assert ids_bot.styles(text + " ⿰木木 ") == named, text
+    for text in ("ペンギン", "サスペンス", "明朝的", "明朝確認します", "說明體", "立刻本該", "這一刻本來", "Pen is broken",
+                 "Regular updates", "a regular pen", "정리해서체크", "⿰木版", "⿰木楷", "LR木版"):
+        assert ids_bot.styles(text + " 、⿰木木") == ["sans"], text
+
+
+def test_an_echo_by_a_bot_repeats_no_card_of_another_style():
+    matrix = Fake("mxc://example/card1", {"event_id": "$a"}, "mxc://example/card2", {"event_id": "$b"})
+    bot = ids_bot.Bot(matrix, ids_bot.State(), fetch_card=fake_card)
+    bot.user_id = USER
+    bot.answer(ROOM, message("木版體 ⿰木木"))
+    echo = message("⿰木木 哈哈", sender="@bigfatfish:example")
+    echo["event_id"] = "$echo"
+    bot.answer(ROOM, echo)
+    assert len(matrix.uploads) == 1
 
 
 def test_several_styles_stay_within_the_card_limit():

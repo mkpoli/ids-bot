@@ -771,18 +771,21 @@ def wanted(event: dict[str, Any], user_id: str) -> list[str]:
     return sequences(body)[:MOST]
 
 
-# Regular and Pen are plain words too, so they name a style only with their capital and not before
-# another plain word (Regular updates).
-_AS_NAME = r"(?! (?!(?:script|style|writing|and|or|in|is|has|looks)\b)[a-z])"
-# The Workshop's name of each style beside the words messages name it by.
-STYLE_WORDS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("sans", re.compile(r"黑[體体]|고딕|ゴシック|\bSans\b(?!-serif)|\bGothic\b")),
-    ("serif", re.compile(r"(?<![仿倣])宋[體体]|明朝|(?<![本刻版])明[體体]|명조|(?<!Sans )(?<!Sans-)\bSerif\b")),
-    ("woodblock", re.compile(r"木[版刻][體体版本]?|刻本|목판|\b[Ww]oodblock\b")),
-    ("fangsong", re.compile(r"[仿倣]宋|방송[體체]|\bFangsong\b")),
-    ("regular", re.compile(r"(?<!文)楷[體体書书]|正楷|해서[體체]|\bRegular\b" + _AS_NAME)),
-    ("pen-writing", re.compile(r"[手][寫写書书][體体]|[硬鋼钢][筆笔]|文楷|펜글씨|ペン|\bPen\b" + _AS_NAME)),
-)
+# The names messages give each style of the Workshop. At one place the first alternative that fits is
+# read and used up, so 仿宋體 is no 宋體 and 硬筆楷體 no 楷體. Regular and Pen are plain words too:
+# they count beside another style's name, before a description or a word such as "style", or after "in".
+_ENGLISH = r"(?:Sans|Serif|Woodblock|Fangsong|Regular|Pen)\b"
+_NAMED = (rf"(?:(?<=\bin )|(?<=\band )|(?<=\bor )|(?<=\bvs )|(?<=, )|(?<=/)|(?={{}}(?:\s+(?:Kai|style|script|writing|font|"
+          rf"glyph|face|card|drawing)s?\b|\s*(?:,|/|and\b|or\b|vs\b\.?)\s*{_ENGLISH}|[\s,.:]*[\u2ff0-\u2fff])))")
+STYLE_WORDS = re.compile("|".join((
+    r"(?P<pen>手[寫写書书][體体]|[硬鋼钢][筆笔](?:[楷字書书]?[體体])?|文楷[體体]?|ペン(?:字|書)体?|펜글씨체?|"
+    + _NAMED.format("Pen") + r"Pen\b)",
+    r"(?P<woodblock>木[版刻](?:本|明朝|宋)?[體体]?|刻本[體体]|목판|\b[Ww]oodblock\b)",
+    r"(?P<fangsong>[仿倣]宋[體体]?|방송[體체]|\bFangsong\b)",
+    r"(?P<sans>[黑黒][體体]|고딕|ゴシック|\b[Ss]ans[- ][Ss]erif\b|\bSans\b|\bGothic\b)",
+    r"(?P<serif>宋[體体]|明朝[體体]|(?<![說説说證証证文照發発发聲声透])明[體体]|명조|\bSerif\b)",
+    r"(?P<regular>楷[體体書书]|(?<![가-힣])해서[體체]|" + _NAMED.format("Regular") + r"Regular\b)",
+)))
 STYLE_NAMES = {"sans": "Sans", "serif": "Serif", "woodblock": "Woodblock", "fangsong": "Fangsong",
                "regular": "Regular", "pen-writing": "Pen"}
 
@@ -800,9 +803,12 @@ def styles(text: str) -> list[str]:
 
     The components of a description name no style, so ⿰木版 is not a request for Woodblock.
     """
+    text = URL_RE.sub(" ", text)
     for sequence in sequences(text):
         text = text.replace(sequence, sequence[0])
-    return [style for style, words in STYLE_WORDS if words.search(text)] or ["sans"]
+    text = re.sub(r"(?<![A-Za-z])[A-Z]{2}[\u2e80-\u9fff]{2}", "\u2ff0", text)
+    named = {str(match.lastgroup) for match in STYLE_WORDS.finditer(text)}
+    return [style for style in STYLE_NAMES if style.removesuffix("-writing") in named] or ["sans"]
 
 
 def cards(event: dict[str, Any], user_id: str) -> list[Card]:
@@ -1851,7 +1857,12 @@ class Bot:
             localpart = sender[1:].split(":", 1)[0].lower() if sender.startswith("@") else sender.lower()
             is_bot_sender = localpart == "bigfatfish" or localpart.endswith(("bot", "_bot", "-bot"))
             if is_bot_sender:
-                descriptions = [card for card in descriptions if (room_id, card.sequence, card.style) not in self._recent]
+                descriptions = [
+                    card for card in descriptions
+                    # An echo that names no style repeats the description in whatever style was answered.
+                    if not any((room_id, card.sequence, style) in self._recent
+                               for style in (STYLE_NAMES if card.style == "sans" else (card.style,)))
+                ]
                 if not descriptions:
                     return
             for card in descriptions:
