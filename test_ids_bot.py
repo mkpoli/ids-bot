@@ -78,8 +78,12 @@ class Fake:
         return answer
 
 
-def fake_card(_sequence: str) -> bytes:
+def fake_card(_sequence: str, _style: str = "sans") -> bytes:
     return SAMPLE_PNG
+
+
+def card(sequence: str, style: str = "sans") -> ids_bot.Card:
+    return ids_bot.Card(sequence, style, ids_bot.card_url(sequence, style))
 
 
 def test_reads_each_description_in_a_message():
@@ -295,7 +299,7 @@ def test_reads_text_and_emotes_but_not_notices():
 
 
 def test_answers_with_percent_encoded_fallback_links():
-    content = ids_bot.reply_content(["⿰木木", "⿱日曰"], "$event")
+    content = ids_bot.reply_content([card("⿰木木"), card("⿱日曰")], "$event")
     assert content["body"] == (
         "⿰木木 https://ids.mkpo.li/%E2%BF%B0%E6%9C%A8%E6%9C%A8\n"
         "⿱日曰 https://ids.mkpo.li/%E2%BF%B1%E6%97%A5%E6%9B%B0"
@@ -311,7 +315,7 @@ def test_answers_with_percent_encoded_fallback_links():
 
 def test_builds_image_reply_with_sequence_caption_and_dimensions():
     content = ids_bot.image_reply_content(
-        "⿳宀大寸",
+        card("⿳宀大寸"),
         "mxc://example/card1",
         size=len(SAMPLE_PNG),
         width=1200,
@@ -366,7 +370,7 @@ def test_combines_multiple_descriptions_into_one_list_image():
     card_a = make_png(12, 10, (255, 0, 0, 255), row0_filter=1)
     card_b = make_png(12, 10, (0, 255, 0, 255), row0_filter=4)
 
-    def fetch(seq: str) -> bytes:
+    def fetch(seq: str, _style: str = "sans") -> bytes:
         fetched.append(seq)
         return card_a if seq == "⿱⿻韦丷吋" else card_b
 
@@ -411,7 +415,7 @@ def test_stack_pngs_reconstructs_all_row0_filters_and_falls_back_on_mismatch():
     wide = make_png(10, 4, (1, 2, 3, 255))
     narrow = make_png(8, 4, (4, 5, 6, 255))
     matrix = Fake("mxc://example/c0", {"event_id": "$a0"}, "mxc://example/c1", {"event_id": "$a1"})
-    bot = ids_bot.Bot(matrix, ids_bot.State(), fetch_card=lambda s: wide if s == "⿰木木" else narrow)
+    bot = ids_bot.Bot(matrix, ids_bot.State(), fetch_card=lambda s, _style: wide if s == "⿰木木" else narrow)
     bot.user_id = USER
     bot.answer(ROOM, message("⿰木木 ⿱日曰"))
     assert len(matrix.uploads) == 2 and len(matrix.calls) == 2
@@ -422,7 +426,7 @@ def test_stack_pngs_reconstructs_all_row0_filters_and_falls_back_on_mismatch():
 
 
 def test_falls_back_to_link_when_card_fetch_or_upload_fails():
-    def fetch(seq: str) -> bytes:
+    def fetch(seq: str, _style: str = "sans") -> bytes:
         if seq == "⿱日曰":
             raise ids_bot.CardError("502: bad gateway")
         return SAMPLE_PNG
@@ -594,9 +598,12 @@ def test_raises_auth_errors_on_startup():
 def test_fetch_card_requests_revalidation(monkeypatch):
     from io import BytesIO
 
+    class Answer(BytesIO):
+        headers: dict[str, str] = {}
+
     def fetch(request, *, timeout):
         assert request.get_header("Cache-control") == "no-cache"
-        return BytesIO(SAMPLE_PNG)
+        return Answer(SAMPLE_PNG)
 
     monkeypatch.setattr(ids_bot.urllib.request, "urlopen", fetch)
     assert ids_bot.fetch_card("⿰木木") == SAMPLE_PNG
@@ -629,7 +636,7 @@ def test_rechecks_the_workshop_before_reusing_a_card():
     new = make_png(8, 4, (1, 2, 3, 255))
     images = iter([old, new, new])
     matrix = Fake("mxc://example/old", {}, "mxc://example/new", {}, {})
-    bot = ids_bot.Bot(matrix, ids_bot.State(), fetch_card=lambda _: next(images))
+    bot = ids_bot.Bot(matrix, ids_bot.State(), fetch_card=lambda _, _style: next(images))
     bot.user_id = USER
     for index in range(3):
         bot.answer(ROOM, message("⿱吅⿹⿷尤口口") | {"event_id": f"$event{index}"})
@@ -645,7 +652,7 @@ def test_reuses_a_combined_upload_until_one_image_changes():
     changed = make_png(8, 4, (7, 8, 9, 255))
     images = iter([first, second, first, second, first, changed])
     matrix = Fake("mxc://example/list", {}, {}, "mxc://example/revised", {})
-    bot = ids_bot.Bot(matrix, ids_bot.State(), fetch_card=lambda _: next(images))
+    bot = ids_bot.Bot(matrix, ids_bot.State(), fetch_card=lambda _, _style: next(images))
     bot.user_id = USER
     for index in range(3):
         bot.answer(ROOM, message("⿱吅⿹⿷尤口口 ⿱吅⿹⿷尢口口") | {"event_id": f"$list{index}"})
@@ -662,7 +669,7 @@ def test_failed_refresh_uses_a_link_and_retries_the_next_upload():
     new = make_png(8, 4, (4, 5, 6, 255))
     images = iter([old, b"invalid", new, new])
     matrix = Fake("mxc://example/old", {}, {}, ids_bot.MatrixError(503, "busy"), {}, "mxc://example/new", {})
-    bot = ids_bot.Bot(matrix, ids_bot.State(), fetch_card=lambda _: next(images))
+    bot = ids_bot.Bot(matrix, ids_bot.State(), fetch_card=lambda _, _style: next(images))
     bot.user_id = USER
     for index in range(4):
         bot.answer(ROOM, message("⿰木木") | {"event_id": f"$event{index}"})
@@ -679,7 +686,7 @@ def test_upload_cache_evicts_the_least_recently_used_image(monkeypatch):
         "mxc://example/a", {}, "mxc://example/b", {}, {},
         "mxc://example/c", {}, {}, "mxc://example/b2", {},
     )
-    bot = ids_bot.Bot(matrix, ids_bot.State(), fetch_card=lambda _: next(images))
+    bot = ids_bot.Bot(matrix, ids_bot.State(), fetch_card=lambda _, _style: next(images))
     bot.user_id = USER
     for index in range(6):
         bot.answer(ROOM, message("⿰木木") | {"event_id": f"$event{index}"})
@@ -688,7 +695,7 @@ def test_upload_cache_evicts_the_least_recently_used_image(monkeypatch):
 
 def test_suppresses_recent_bot_echo_in_same_room_but_renders_new_ids():
     matrix = Fake("mxc://example/card0", {"event_id": "$a1"}, {"event_id": "$a2"})
-    bot = ids_bot.Bot(matrix, ids_bot.State(), fetch_card=lambda _s: SAMPLE_PNG, dedup_seconds=90.0)
+    bot = ids_bot.Bot(matrix, ids_bot.State(), fetch_card=lambda _s, _style: SAMPLE_PNG, dedup_seconds=90.0)
     bot.user_id = USER
 
     bot.answer(ROOM, message("⿴🐟🐋"))
@@ -959,7 +966,7 @@ def test_captions_an_encoded_description_with_its_character_and_code():
     lookup.refresh()
     found = lookup.find("⿰書史")
     content = ids_bot.image_reply_content(
-        "⿰書史", "mxc://example/card1", size=1, width=1, height=1, event_id="$event", found=found,
+        card("⿰書史"), "mxc://example/card1", size=1, width=1, height=1, event_id="$event", found=found,
     )
     url = "https://ids.mkpo.li/%E2%BF%B0%E6%9B%B8%E5%8F%B2"
     assert content["body"] == f"⿰書史→「𭨡」U+2DA21\n{url}"
@@ -971,7 +978,7 @@ def test_links_each_record_in_the_html_caption():
     assert found.html() == (
         '→R+002A <a href="https://rare.glyphatlas.org/R+002A">https://rare.glyphatlas.org/R+002A</a>'
     )
-    content = ids_bot.reply_content(["⿰木木", "⿱日曰"], "$event", {"⿰木木": ids_bot.Found(["林"])})
+    content = ids_bot.reply_content([card("⿰木木"), card("⿱日曰")], "$event", {"⿰木木": ids_bot.Found(["林"])})
     assert content["body"].splitlines()[0] == "⿰木木→「林」U+6797 https://ids.mkpo.li/%E2%BF%B0%E6%9C%A8%E6%9C%A8"
     assert content["body"].splitlines()[1].startswith("⿱日曰 https://")
 
@@ -1066,3 +1073,63 @@ def test_opens_an_index_whose_path_needs_quoting(tmp_path):
     lookup = ids_bot.Lookup(path, fetch_corpus=offline)
     lookup.refresh()
     assert lookup.encoded("⿰書史") == ["𭨡"]
+
+
+def test_a_card_is_drawn_in_each_style_the_message_names():
+    def named(text):
+        return [(c.sequence, c.style) for c in ids_bot.cards(message(text), USER)]
+
+    assert named("⿺小口") == [("⿺小口", "sans")]
+    assert named("木版體的 ⿺小口 修好了") == [("⿺小口", "woodblock")]
+    assert named("宋體 ⿱其朩") == [("⿱其朩", "serif")]
+    assert named("仿宋和硬筆的 ⿰口青") == [("⿰口青", "fangsong"), ("⿰口青", "pen-writing")]
+    assert named("木版體·倣宋 ⿰木木 ⿱日曰") == [
+        ("⿰木木", "woodblock"), ("⿰木木", "fangsong"), ("⿱日曰", "woodblock"), ("⿱日曰", "fangsong")]
+    assert named("明朝體에서 ⿰木木") == [("⿰木木", "serif")]
+    assert named("⿰木木 in Regular and Pen") == [("⿰木木", "regular"), ("⿰木木", "pen-writing")]
+    assert ids_bot.cards(message("宋體 ⿰木木"), USER)[0].url.endswith(".png?face=serif")
+
+
+def test_reads_style_names_and_no_look_alikes():
+    for text, named in {
+        "黒体と明朝体": ["sans", "serif"], "Sans-serif and Serif": ["sans", "serif"], "sans Serif": ["sans"],
+        "硬筆楷體": ["pen-writing"], "木版明朝": ["woodblock"], "仿宋體": ["fangsong"], "霞鶩文楷": ["pen-writing"],
+        "Regular vs Pen": ["regular", "pen-writing"], "Regular font": ["regular"], "Serif, Regular, Pen": ["serif", "regular", "pen-writing"],
+        "木刻體的": ["woodblock"], "楷體的": ["regular"], "See https://example.com/Woodblock/foo": ["sans"],
+    }.items():
+        assert ids_bot.styles(text + " ⿰木木 ") == named, text
+    for text in ("ペンギン", "サスペンス", "明朝的", "明朝確認します", "說明體", "立刻本該", "這一刻本來", "Pen is broken",
+                 "Regular updates", "a regular pen", "정리해서체크", "⿰木版", "⿰木楷", "LR木版"):
+        assert ids_bot.styles(text + " 、⿰木木") == ["sans"], text
+
+
+def test_an_echo_by_a_bot_repeats_no_card_of_another_style():
+    matrix = Fake("mxc://example/card1", {"event_id": "$a"}, "mxc://example/card2", {"event_id": "$b"})
+    bot = ids_bot.Bot(matrix, ids_bot.State(), fetch_card=fake_card)
+    bot.user_id = USER
+    bot.answer(ROOM, message("木版體 ⿰木木"))
+    echo = message("⿰木木 哈哈", sender="@bigfatfish:example")
+    echo["event_id"] = "$echo"
+    bot.answer(ROOM, echo)
+    assert len(matrix.uploads) == 1
+
+
+def test_several_styles_stay_within_the_card_limit():
+    many = " ".join("⿰木" + c for c in "口日月火水金土山川田")
+    drawn = ids_bot.cards(message("宋體、仿宋、木版體 " + many), USER)
+    assert len(drawn) == 9 and {c.style for c in drawn} == {"serif", "woodblock", "fangsong"}
+
+
+def test_a_card_in_another_style_than_asked_is_refused(monkeypatch):
+    from io import BytesIO
+
+    class Answer(BytesIO):
+        headers: dict[str, str] = {}
+
+    monkeypatch.setattr(ids_bot.urllib.request, "urlopen", lambda *_a, **_kw: Answer(SAMPLE_PNG))
+    try:
+        ids_bot.fetch_card("⿺小口", "woodblock")
+    except ids_bot.CardError as error:
+        assert "woodblock" in str(error)
+    else:
+        raise AssertionError("a Sans card passed for Woodblock")
