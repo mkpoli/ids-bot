@@ -43,7 +43,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from functools import cache
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 T = TypeVar("T")
 
@@ -771,6 +771,60 @@ def wanted(event: dict[str, Any], user_id: str) -> list[str]:
     return sequences(body)[:MOST]
 
 
+# Regular and Pen are plain words too, so they name a style only with their capital and not before
+# another plain word (Regular updates).
+_AS_NAME = r"(?! (?!(?:script|style|writing|and|or|in|is|has|looks)\b)[a-z])"
+# The Workshop's name of each style beside the words messages name it by.
+STYLE_WORDS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("sans", re.compile(r"黑[體体]|고딕|ゴシック|\bSans\b(?!-serif)|\bGothic\b")),
+    ("serif", re.compile(r"(?<![仿倣])宋[體体]|明朝|(?<![本刻版])明[體体]|명조|(?<!Sans )(?<!Sans-)\bSerif\b")),
+    ("woodblock", re.compile(r"木[版刻][體体版本]?|刻本|목판|\b[Ww]oodblock\b")),
+    ("fangsong", re.compile(r"[仿倣]宋|방송[體체]|\bFangsong\b")),
+    ("regular", re.compile(r"(?<!文)楷[體体書书]|正楷|해서[體체]|\bRegular\b" + _AS_NAME)),
+    ("pen-writing", re.compile(r"[手][寫写書书][體体]|[硬鋼钢][筆笔]|文楷|펜글씨|ペン|\bPen\b" + _AS_NAME)),
+)
+STYLE_NAMES = {"sans": "Sans", "serif": "Serif", "woodblock": "Woodblock", "fangsong": "Fangsong",
+               "regular": "Regular", "pen-writing": "Pen"}
+
+
+class Card(NamedTuple):
+    """One card the bot posts: the description, the style it is drawn in, and the picture's address."""
+
+    sequence: str
+    style: str
+    url: str
+
+
+def styles(text: str) -> list[str]:
+    """The styles `text` names, in the Workshop's order; Sans alone where it names none.
+
+    The components of a description name no style, so ⿰木版 is not a request for Woodblock.
+    """
+    for sequence in sequences(text):
+        text = text.replace(sequence, sequence[0])
+    return [style for style, words in STYLE_WORDS if words.search(text)] or ["sans"]
+
+
+def cards(event: dict[str, Any], user_id: str) -> list[Card]:
+    """The cards that answer a message: each description once in every style the message names.
+
+    This is the whole choice of the bot, so a program that wants to know what the bot will post for a
+    message calls it with the message. At most `MOST` cards answer one message; a description
+    whose styles no longer all fit is left out whole.
+    """
+    descriptions = wanted(event, user_id)
+    if not descriptions:
+        return []
+    named = styles(_unquoted(event["content"]["body"]))
+    return [Card(sequence, style, card_url(sequence, style))
+            for sequence in descriptions[:MOST // len(named)] for style in named]
+
+
+def titled(card: Card) -> str:
+    """The description as a caption names it, with its style unless that is the usual Sans."""
+    return card.sequence if card.style == "sans" else f"{card.sequence} ({STYLE_NAMES[card.style]})"
+
+
 def link(sequence: str) -> str:
     """The Workshop page a description opens, percent-encoded so plain-text clients keep it clickable."""
     encoded = urllib.parse.quote(sequence, safe="")
@@ -779,9 +833,10 @@ def link(sequence: str) -> str:
     return WORKSHOP + encoded
 
 
-def card_url(sequence: str) -> str:
-    """The rendered PNG card URL the IDS Workshop serves for a description."""
-    return f"{WORKSHOP}og/{urllib.parse.quote(sequence, safe='')}.png"
+def card_url(sequence: str, style: str = "sans") -> str:
+    """The rendered PNG card URL the IDS Workshop serves for a description in a style."""
+    face = "" if style == "sans" else f"?face={style}"
+    return f"{WORKSHOP}og/{urllib.parse.quote(sequence, safe='')}.png{face}"
 
 
 def card_filename(sequence: str) -> str:
@@ -1419,9 +1474,9 @@ def stack_pngs(cards: list[bytes], *, divider: int = 8) -> bytes:
     return combined
 
 
-def fetch_card(sequence: str, *, timeout: float = CARD_TIMEOUT) -> bytes:
-    """Download the rendered PNG card for `sequence` from the IDS Workshop."""
-    request = urllib.request.Request(card_url(sequence), headers={
+def fetch_card(sequence: str, style: str = "sans", *, timeout: float = CARD_TIMEOUT) -> bytes:
+    """Download the rendered PNG card for `sequence` in `style` from the IDS Workshop."""
+    request = urllib.request.Request(card_url(sequence, style), headers={
         "User-Agent": USER_AGENT,
         "Accept": "image/png",
         "Cache-Control": "no-cache",
@@ -1429,6 +1484,9 @@ def fetch_card(sequence: str, *, timeout: float = CARD_TIMEOUT) -> bytes:
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = response.read(MAX_CARD_BYTES + 1)
+            drawn = response.headers.get("x-og-face", "sans")
+            if drawn != style:
+                raise CardError(f"asked for {style}, got a card in {drawn}")
     except urllib.error.HTTPError as error:
         raise CardError(f"{error.code}: {error.reason}") from None
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as error:
@@ -1439,7 +1497,7 @@ def fetch_card(sequence: str, *, timeout: float = CARD_TIMEOUT) -> bytes:
 
 
 def image_reply_content(
-    sequence: str,
+    card: Card,
     mxc_uri: str,
     *,
     size: int,
@@ -1449,14 +1507,14 @@ def image_reply_content(
     found: Found | None = None,
 ) -> dict[str, Any]:
     """The image message that answers `event_id` with a rendered Workshop card and encoded link."""
-    url = link(sequence)
+    url = link(card.sequence)
     found = found or Found()
     return {
         "msgtype": "m.image",
-        "body": f"{sequence}{found.text()}\n{url}",
-        "filename": card_filename(sequence),
+        "body": f"{titled(card)}{found.text()}\n{url}",
+        "filename": card_filename(card.sequence),
         "format": "org.matrix.custom.html",
-        "formatted_body": f'{html.escape(sequence)}{found.html()}<br /><a href="{url}">{url}</a>',
+        "formatted_body": f'{html.escape(titled(card))}{found.html()}<br /><a href="{url}">{url}</a>',
         "url": mxc_uri,
         "info": {
             "mimetype": "image/png",
@@ -1469,7 +1527,7 @@ def image_reply_content(
 
 
 def image_list_reply_content(
-    descriptions: list[str],
+    descriptions: list[Card],
     mxc_uri: str,
     *,
     size: int,
@@ -1483,7 +1541,7 @@ def image_list_reply_content(
     return {
         "msgtype": "m.image",
         "body": body,
-        "filename": list_filename(descriptions),
+        "filename": list_filename([titled(card) for card in descriptions]),
         "format": "org.matrix.custom.html",
         "formatted_body": formatted,
         "url": mxc_uri,
@@ -1497,20 +1555,20 @@ def image_list_reply_content(
     }
 
 
-def _listing(descriptions: list[str], found: dict[str, Found]) -> tuple[str, str]:
+def _listing(descriptions: list[Card], found: dict[str, Found]) -> tuple[str, str]:
     """One line for each description, plain and as HTML: the description, what it is, and its Workshop link."""
     none = Found()
     body = "\n".join(
-        f"{sequence}{found.get(sequence, none).text()} {link(sequence)}" for sequence in descriptions
+        f"{titled(card)}{found.get(card.sequence, none).text()} {link(card.sequence)}" for card in descriptions
     )
     formatted = "<br />".join(
-        f'{html.escape(sequence)}{found.get(sequence, none).html()} <a href="{link(sequence)}">{link(sequence)}</a>'
-        for sequence in descriptions
+        f'{html.escape(titled(card))}{found.get(card.sequence, none).html()} <a href="{link(card.sequence)}">{link(card.sequence)}</a>'
+        for card in descriptions
     )
     return body, formatted
 
 
-def reply_content(descriptions: list[str], event_id: str, found: dict[str, Found] | None = None) -> dict[str, Any]:
+def reply_content(descriptions: list[Card], event_id: str, found: dict[str, Found] | None = None) -> dict[str, Any]:
     """Fallback text message when a description's card could not be rendered or uploaded."""
     body, formatted = _listing(descriptions, found or {})
     return {
@@ -1637,7 +1695,7 @@ class Bot:
         state: State,
         *,
         refresh_seconds: float = REFRESH_SECONDS,
-        fetch_card: Callable[[str], bytes] = fetch_card,
+        fetch_card: Callable[[str, str], bytes] = fetch_card,
         dedup_seconds: float = 90.0,
         lookup: Lookup | None = None,
     ):
@@ -1648,7 +1706,7 @@ class Bot:
         self._fetch_card = fetch_card
         self._uploads: OrderedDict[bytes, str] = OrderedDict()
         self._dedup_seconds = dedup_seconds
-        self._recent: dict[tuple[str, str], float] = {}
+        self._recent: dict[tuple[str, str, str], float] = {}
         self.user_id = ""
         self._joined_at = 0.0
 
@@ -1755,18 +1813,18 @@ class Bot:
             log.exception("looking up %s", sequence)
             return Found()
 
-    def _send_single_card(self, room_id: str, event_id: str, sequence: str, index: int, found: Found) -> bool:
+    def _send_single_card(self, room_id: str, event_id: str, card: Card, index: int, found: Found) -> bool:
         try:
-            data = self._fetch_card(sequence)
+            data = self._fetch_card(card.sequence, card.style)
             width, height = png_dimensions(data)
-            mxc_uri = self._upload_card(data, card_filename(sequence))
+            mxc_uri = self._upload_card(data, card_filename(card.sequence))
         except (CardError, MatrixError) as error:
-            log.warning("card for %s in %s: %s; falling back to link", sequence, room_id, error)
+            log.warning("card for %s in %s: %s; falling back to link", titled(card), room_id, error)
             return False
         txn = transaction_id(event_id, index)
         path = f"/_matrix/client/v3/rooms/{_room(room_id)}/send/m.room.message/{txn}"
         content = image_reply_content(
-            sequence,
+            card,
             mxc_uri,
             size=len(data),
             width=width,
@@ -1781,7 +1839,7 @@ class Bot:
         return True
 
     def answer(self, room_id: str, event: dict[str, Any]) -> None:
-        descriptions = wanted(event, self.user_id)
+        descriptions = cards(event, self.user_id)
         event_id = event.get("event_id")
         if not descriptions or not isinstance(event_id, str):
             return
@@ -1793,73 +1851,73 @@ class Bot:
             localpart = sender[1:].split(":", 1)[0].lower() if sender.startswith("@") else sender.lower()
             is_bot_sender = localpart == "bigfatfish" or localpart.endswith(("bot", "_bot", "-bot"))
             if is_bot_sender:
-                descriptions = [seq for seq in descriptions if (room_id, seq) not in self._recent]
+                descriptions = [card for card in descriptions if (room_id, card.sequence, card.style) not in self._recent]
                 if not descriptions:
                     return
-            for seq in descriptions:
-                self._recent[(room_id, seq)] = now
-        found = {sequence: self._find(sequence) for sequence in descriptions}
-        fallback: list[str] = []
+            for card in descriptions:
+                self._recent[(room_id, card.sequence, card.style)] = now
+        found = {sequence: self._find(sequence) for sequence in dict.fromkeys(card.sequence for card in descriptions)}
+        fallback: list[Card] = []
         if len(descriptions) == 1:
-            if not self._send_single_card(room_id, event_id, descriptions[0], 0, found[descriptions[0]]):
+            if not self._send_single_card(room_id, event_id, descriptions[0], 0, found[descriptions[0].sequence]):
                 fallback.append(descriptions[0])
         else:
-            fetched: list[tuple[str, bytes]] = []
-            for sequence in descriptions:
+            fetched: list[tuple[Card, bytes]] = []
+            for card in descriptions:
                 try:
-                    data = self._fetch_card(sequence)
+                    data = self._fetch_card(card.sequence, card.style)
                     png_dimensions(data)
                 except CardError as error:
-                    log.warning("card for %s in %s: %s; falling back to link", sequence, room_id, error)
-                    fallback.append(sequence)
+                    log.warning("card for %s in %s: %s; falling back to link", titled(card), room_id, error)
+                    fallback.append(card)
                     continue
-                fetched.append((sequence, data))
+                fetched.append((card, data))
             if len(fetched) == 1:
-                seq, data = fetched[0]
+                card, data = fetched[0]
                 width, height = png_dimensions(data)
                 try:
-                    mxc_uri = self._upload_card(data, card_filename(seq))
+                    mxc_uri = self._upload_card(data, card_filename(card.sequence))
                     txn = transaction_id(event_id, 0)
                     path = f"/_matrix/client/v3/rooms/{_room(room_id)}/send/m.room.message/{txn}"
                     self.send(path, image_reply_content(
-                        seq, mxc_uri, size=len(data), width=width, height=height, event_id=event_id,
-                        found=found[seq],
+                        card, mxc_uri, size=len(data), width=width, height=height, event_id=event_id,
+                        found=found[card.sequence],
                     ))
                 except MatrixError as error:
-                    log.warning("card upload/send for %s in %s: %s; falling back to link", seq, room_id, error)
-                    fallback.append(seq)
+                    log.warning("card upload/send for %s in %s: %s; falling back to link", titled(card), room_id, error)
+                    fallback.append(card)
             elif len(fetched) >= 2:
-                seqs = [seq for seq, _ in fetched]
+                listed = [card for card, _ in fetched]
                 try:
                     combined = stack_pngs([data for _, data in fetched])
                 except CardError as error:
                     log.warning("combining %d cards in %s: %s; sending individually", len(fetched), room_id, error)
-                    for idx, (seq, data) in enumerate(fetched):
+                    for idx, (card, data) in enumerate(fetched):
                         width, height = png_dimensions(data)
                         try:
-                            mxc_uri = self._upload_card(data, card_filename(seq))
+                            mxc_uri = self._upload_card(data, card_filename(card.sequence))
                             txn = transaction_id(event_id, idx)
                             path = f"/_matrix/client/v3/rooms/{_room(room_id)}/send/m.room.message/{txn}"
                             self.send(path, image_reply_content(
-                                seq, mxc_uri, size=len(data), width=width, height=height, event_id=event_id,
-                                found=found[seq],
+                                card, mxc_uri, size=len(data), width=width, height=height, event_id=event_id,
+                                found=found[card.sequence],
                             ))
                         except MatrixError as send_error:
-                            log.warning("card for %s in %s: %s; falling back to link", seq, room_id, send_error)
-                            fallback.append(seq)
+                            log.warning("card for %s in %s: %s; falling back to link", titled(card), room_id, send_error)
+                            fallback.append(card)
                 else:
                     width, height = png_dimensions(combined)
                     try:
-                        mxc_uri = self._upload_card(combined, list_filename(seqs))
+                        mxc_uri = self._upload_card(combined, list_filename([titled(card) for card in listed]))
                         txn = transaction_id(event_id, "list")
                         path = f"/_matrix/client/v3/rooms/{_room(room_id)}/send/m.room.message/{txn}"
                         self.send(path, image_list_reply_content(
-                            seqs, mxc_uri, size=len(combined), width=width, height=height, event_id=event_id,
+                            listed, mxc_uri, size=len(combined), width=width, height=height, event_id=event_id,
                             found=found,
                         ))
                     except MatrixError as error:
                         log.warning("combined card in %s: %s; falling back to links", room_id, error)
-                        fallback.extend(seqs)
+                        fallback.extend(listed)
         if fallback:
             txn = transaction_id(event_id, "fallback")
             path = f"/_matrix/client/v3/rooms/{_room(room_id)}/send/m.room.message/{txn}"
