@@ -609,6 +609,34 @@ def test_fetch_card_requests_revalidation(monkeypatch):
     assert ids_bot.fetch_card("⿰木木") == SAMPLE_PNG
 
 
+def test_each_release_of_the_workshop_has_its_own_card_address(monkeypatch):
+    from io import BytesIO
+
+    class Answer(BytesIO):
+        headers: dict[str, str] = {"x-og-face": "serif"}
+
+    asked, now, version = [], [1000.0], [b'{"site": "984030773a8b0ca4f830406ef6d8cefe3c288000"}']
+
+    def fetch(request, *, timeout):
+        asked.append(request.full_url.removeprefix(ids_bot.WORKSHOP))
+        if not asked[-1].endswith("api/version"):
+            return Answer(SAMPLE_PNG)
+        if version[0] is None:
+            raise TimeoutError
+        return Answer(version[0])
+
+    monkeypatch.setattr(ids_bot, "_release", ("", 0.0))
+    monkeypatch.setattr(ids_bot.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ids_bot.urllib.request, "urlopen", fetch)
+    ids_bot.fetch_card("明", "serif")
+    ids_bot.fetch_card("明", "serif")
+    assert asked == ["api/version"] + ["og/%E6%98%8E.png?face=serif&v=984030773a"] * 2
+    for answer in (None, b"<html>", b'{"site": "a&b"}', b"[]"):
+        version[0], now[0] = answer, now[0] + 121
+        ids_bot.fetch_card("明", "serif")
+        assert asked[-2:] == ["api/version", "og/%E6%98%8E.png?face=serif"]
+
+
 def test_fetch_card_wraps_incomplete_read_as_card_error(monkeypatch):
     import http.client
 
