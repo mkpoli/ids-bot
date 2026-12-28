@@ -67,6 +67,8 @@ CORPUS_STATUSES = frozenset(("ready", "unresolved", "unsupported"))
 RARE = "https://rare.glyphatlas.org/"
 RARE_TIMEOUT = 5.0
 RARE_PAUSE = 60.0
+RELEASE_TIMEOUT = 5.0
+RELEASE_AGE = 120.0
 
 # The operators the Workshop reads, each with how many descriptions it takes (its `OPERATORS`).
 OPERATORS = {
@@ -1480,9 +1482,35 @@ def stack_pngs(cards: list[bytes], *, divider: int = 8) -> bytes:
     return combined
 
 
+# Which release the Workshop shows, and until when that is taken as known.
+_release: tuple[str, float] = ("", 0.0)
+
+
+def workshop_release() -> str:
+    """The release the Workshop shows, asked again after two minutes; empty when it does not say."""
+    global _release
+    if time.monotonic() < _release[1]:
+        return _release[0]
+    found = ""
+    try:
+        request = urllib.request.Request(f"{WORKSHOP}api/version", headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(request, timeout=RELEASE_TIMEOUT) as response:
+            site = json.loads(response.read(10_000))["site"]
+        if re.fullmatch(r"[0-9a-f]{10,64}", site):
+            found = site[:10]
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as error:
+        log.info("the Workshop does not say its release: %s", type(error).__name__)
+    _release = found, time.monotonic() + RELEASE_AGE
+    return found
+
+
 def fetch_card(sequence: str, style: str = "sans", *, timeout: float = CARD_TIMEOUT) -> bytes:
     """Download the rendered PNG card for `sequence` in `style` from the IDS Workshop."""
-    request = urllib.request.Request(card_url(sequence, style), headers={
+    address = card_url(sequence, style)
+    # The cache in front of the Workshop keeps a card for days, so each release has its own address.
+    if release := workshop_release():
+        address += f"{'&' if '?' in address else '?'}v={release}"
+    request = urllib.request.Request(address, headers={
         "User-Agent": USER_AGENT,
         "Accept": "image/png",
         "Cache-Control": "no-cache",
