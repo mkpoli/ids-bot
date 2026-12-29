@@ -8,6 +8,8 @@ import logging
 import struct
 import zlib
 
+import pytest
+
 import ids_bot
 
 USER = "@idsbot:example"
@@ -1161,3 +1163,15 @@ def test_a_card_in_another_style_than_asked_is_refused(monkeypatch):
         assert "woodblock" in str(error)
     else:
         raise AssertionError("a Sans card passed for Woodblock")
+
+
+@pytest.mark.parametrize("text, found", [
+    ("⿿[-45]足", ["⿿[-45]足"]), ("看看 ⿿[90]足 這個", ["⿿[90]足"]), ("⿿[±45]足", ["⿿[±45]足"]), ("⿿[45d]足", ["⿿[45d]足"]),
+    ("⿰亻⿿[-45]足", ["⿰亻⿿[-45]足"]), ("⿿[360]足", ["⿿[360]足"]), ("⿿足", ["⿿足"]),
+    ("⿿[361]足", []), ("⿿[1:]足", []), ("⿿[foo]足", []), ("⿻[±45]丨日", []), ("⿿[90]", [])])
+def test_a_turn_takes_an_angle(text, found):
+    assert ids_bot.sequences(text) == found
+
+
+def test_the_angle_goes_into_the_address_of_the_card():
+    assert ids_bot.card_url("⿿[-45]足") == "https://ids.mkpo.li/og/%E2%BF%BF%5B-45%5D%E8%B6%B3.png"
