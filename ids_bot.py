@@ -87,9 +87,11 @@ EMPTY = frozenset("⬚＋")
 # Characters that cannot appear in a plain URL path segment on ids.mkpo.li; sequences containing
 # them still compose and render via /og/<encoded>.png, and link via /?ids=<encoded>.
 PATH_UNSAFE = frozenset("/?#%")
-# The operators a zi.tools modifier may follow (its `MODIFIABLE`), and the characters one holds.
-MODIFIABLE = frozenset("⿻⿴⿵⿶⿷⿼㇯")
+# The operators a modifier may follow (the Workshop's `MODIFIABLE`), and what one holds: a crossing matrix or an
+# index as zi.tools writes them, and after ⿿ the angle in whole degrees, at most a full turn.
+MODIFIABLE = frozenset("⿻⿴⿵⿶⿷⿼㇯⿿")
 MODIFIER = re.compile(r"[0-9:,._xabcdlr|-]+")
+ANGLE = re.compile(r"[-±]?(?:360|3[0-5][0-9]|[12]?[0-9]{1,2})d?")
 # The longest description the Workshop serves by path (worker/page.js caps paths at 200);
 # a longer one is read only to find where it ends, so the bot stays silent instead of linking its fragments.
 LONGEST = 200
@@ -325,12 +327,12 @@ def _component(char: str) -> bool:
     return not category.startswith("Z") and category not in ("Cc", "Cf", "Cs")
 
 
-def _modifier_length(text: str, at: int) -> int:
-    """How many characters the zi.tools modifier at `text[at]` takes, 0 where none starts there."""
+def _modifier_length(text: str, at: int, operator: str) -> int:
+    """How many characters the modifier of `operator` at `text[at]` takes, 0 where none starts there."""
     if at >= len(text) or text[at] != "[":
         return 0
     end = text.find("]", at + 1)
-    if end < 0 or end - at > 65 or not MODIFIER.fullmatch(text[at + 1:end]):
+    if end < 0 or end - at > 65 or not (ANGLE if operator == "⿿" else MODIFIER).fullmatch(text[at + 1:end]):
         return 0
     return end - at + 1
 
@@ -386,7 +388,7 @@ def _end_of(text: str, at: int, longest: int, *, customs: bool) -> tuple[int, bo
         if arity is not None:
             at += 1
             if char in MODIFIABLE:
-                skip = _modifier_length(text, at)
+                skip = _modifier_length(text, at, char)
                 if at + skip > limit:
                     return -1, at + skip > cap
                 at += skip
@@ -512,7 +514,7 @@ def _end_of_abbr(text: str, at: int, longest: int) -> tuple[int, str, bool]:
             parts.append(char)
             norm_len += 1
             if char in MODIFIABLE:
-                skip = _modifier_length(text, at)
+                skip = _modifier_length(text, at, char)
                 if skip:
                     parts.append(text[at:at + skip])
                     at += skip
@@ -528,7 +530,7 @@ def _end_of_abbr(text: str, at: int, longest: int) -> tuple[int, str, bool]:
             parts.append(abbr)
             norm_len += 1
             if abbr in MODIFIABLE:
-                skip = _modifier_length(text, at)
+                skip = _modifier_length(text, at, abbr)
                 if skip:
                     parts.append(text[at:at + skip])
                     at += skip
@@ -635,7 +637,7 @@ def _skip_operator_run(text: str, at: int, limit: int) -> int:
             at += 2
         started = True
         if op in MODIFIABLE:
-            at += _modifier_length(text, at)
+            at += _modifier_length(text, at, op)
     return at if started else at + 1
 
 
